@@ -57,8 +57,6 @@ struct LinkState {
     TaskHandle_t heartbeat_task = nullptr;
     bool started = false;
     std::atomic<bool> ready{false};
-    std::atomic<uint8_t> volume{70};
-    std::atomic<bool> volume_dirty{true};
     std::atomic<int32_t> keep_alive_ms{kDefaultKeepAliveMs};
 };
 
@@ -108,8 +106,16 @@ int InitializeSlave(bool wake_first) {
     if (conf.keep_alive_ms > 0) {
         s_link.keep_alive_ms.store(conf.keep_alive_ms);
     }
-    /* The coprocessor booted again, so the level has to be re-sent. */
-    s_link.volume_dirty.store(true);
+    // The volume RPC waits for a reply. Set it on each successful handshake
+    // before exposing the audio link, well ahead of the first PCM packet.
+    const auto volume = std::min<int>(s_link.config.volume_percent, 100);
+    const int volume_result = rpc_music_volume_set(volume);
+    if (volume_result != RPC_ERR_SUCCESS) {
+        ESP_LOGW(kTag, "JL701 volume setup failed (%d), retrying handshake", volume_result);
+        s_link.ready.store(false);
+        return volume_result;
+    }
+    ESP_LOGI(kTag, "JL701 volume set to %d%%", volume);
     s_link.ready.store(true);
     ESP_LOGI(kTag, "JL701 audio ready on UART%d at %d baud",
              static_cast<int>(s_link.config.uart_num),
@@ -301,21 +307,9 @@ bool jl701_audio_link_ready(void) {
     return s_link.ready.load();
 }
 
-void jl701_audio_link_set_volume(uint8_t percent) {
-    s_link.volume.store(percent > 100 ? 100 : percent);
-    s_link.volume_dirty.store(true);
-}
-
 bool jl701_audio_link_write_pcm(const int16_t* pcm, size_t samples) {
     if (pcm == nullptr || !s_link.ready.load()) {
         return false;
-    }
-
-    /* Volume shares the transport with PCM, so it is applied here, on the task
-     * that owns the audio stream, instead of from the caller that changed it. */
-    if (s_link.volume_dirty.exchange(false) &&
-        rpc_music_volume_set(s_link.volume.load()) != RPC_ERR_SUCCESS) {
-        s_link.volume_dirty.store(true);
     }
 
     // The dedicated PCM task owns the continuous 10 ms clock.

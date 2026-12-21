@@ -25,6 +25,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pai-touch-tests-") as tmp:
         root = Path(tmp)
         run_test(root / "chat", [TESTS / "chat" / "session_test.cc"], "-pthread")
+        run_test(root / "soft-start", [TESTS / "audio" / "soft_start_test.cc"])
 
         display = TESTS / "display"
         run_test(root / "rotation", [display / "rotation_test.cc"], "-I", DISPLAY)

@@ -29,6 +29,7 @@ typedef struct {
      * is asked to drive the pin (see board/pins.h). */
     int pa_io;
     int pa_en_level;
+    uint8_t volume_percent;
 } jl701_audio_link_config_t;
 
 /* Starts the UART transport and the first handshake. Returns false when the
@@ -39,10 +40,6 @@ bool jl701_audio_link_start(const jl701_audio_link_config_t* config);
 /* True while the JL701 is initialized and has not been declared dead by the
  * keep-alive task. */
 bool jl701_audio_link_ready(void);
-
-/* Records the requested level. The next PCM write forwards it to the JL701 so
- * every request that shares the transport stays on the audio writer's task. */
-void jl701_audio_link_set_volume(uint8_t percent);
 
 /* Send one 160-sample mono 16 kHz PCM block. Caller owns the 10 ms clock. */
 bool jl701_audio_link_write_pcm(const int16_t* pcm, size_t samples);

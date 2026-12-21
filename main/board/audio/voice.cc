@@ -97,10 +97,15 @@ void WatchLink(void*) {
 void pai::InitVoice(WakeHandler wake) {
     on_wake = wake;
     const jl701_audio_link_config_t config{
-        PAI_JL701_UART, PAI_JL701_TX, PAI_JL701_RX, PAI_JL701_BAUD, -1, 0
+        .uart_num = PAI_JL701_UART,
+        .tx_pin = PAI_JL701_TX,
+        .rx_pin = PAI_JL701_RX,
+        .baud_rate = PAI_JL701_BAUD,
+        .pa_io = -1,
+        .pa_en_level = 0,
+        .volume_percent = 55,
     };
     ESP_ERROR_CHECK(jl701_audio_link_start(&config) ? ESP_OK : ESP_FAIL);
-    jl701_audio_link_set_volume(55);
     ESP_ERROR_CHECK(esp_event_handler_register(RPC_VB_EVENT, VB_EVT_ASR_WORD, Recognized, nullptr));
     ESP_ERROR_CHECK(esp_event_handler_register(RPC_VB_EVENT, VB_EVT_ASR_WORD_EX, Recognized, nullptr));
     ESP_ERROR_CHECK(xTaskCreate(WatchLink, "jl701_words", 4096, nullptr, 3, nullptr) == pdPASS

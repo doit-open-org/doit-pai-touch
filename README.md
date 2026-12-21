@@ -45,7 +45,7 @@ idf.py -p "$PORT" monitor
 | [main/board/](main/board/) | [板级接口](main/board/board.h)和[引脚配置](main/board/pins.h)，下分音频与显示驱动 |
 | [main/wifi/](main/wifi/) | 网络扫描、凭据保存、自动重连和手机配网页 |
 | [components/rpc701/](components/rpc701/) | JL701 串口协议库，`include` 提供公共接口，`src` 实现收发和事件处理 |
-| [tests/](tests/) | 在电脑上运行的对话、显示和 Wi-Fi 测试 |
+| [tests/](tests/) | 在电脑上运行的对话、音频、显示和 Wi-Fi 测试 |
 
 RPC701 的 [协议定义](components/rpc701/protobuf/rpc_messages.proto) 和配套的 protobuf-c 生成代码一同入库，编译时无需额外安装协议生成器。应用通过板级接口使用 RPC701，不依赖外部板级工程。
 
@@ -58,6 +58,7 @@ RPC701 的 [协议定义](components/rpc701/protobuf/rpc_messages.proto) 和配�
 | CST826 | I²C1，地址 `0x15` | SDA 45，SCL 42，复位 46 |
 
 - **无法对话**。先检查串口是否依次出现 `Wi-Fi connected` 和 `Transport connected`。若点屏能对话但语音唤醒无效，检查 `JL701 audio ready` 与 `Wake word` 日志。
+- **首次出声有杂音**。JL701 握手时设置 55% 音量。每次打开播放流，先利用预缓冲时间发送至少 60 ms 的静音，再从首个有效采样开始用 40 ms 平滑淡入。参数在 [soft_start.h](main/app/soft_start.h)。如果只发送全零 PCM 时仍有响声，需要进一步检查 JL701 的 DAC 和功放启用时序。
 - **播放不连续**。[播放任务](main/app/speaker.cc)将 Opus 解码为 16 kHz 单声道 PCM，目标预缓冲为 240 ms，每 10 ms 向 JL701 发送 160 个采样。查看 `speaker` 中的最大发送间隔 `max gap`、重新缓冲次数 `rebuffer` 和本地处理错误数 `errors`。
 - **显示或触摸异常**。[显示驱动](main/board/display/)将原生 240 × 296 屏幕旋转为 296 × 240 横屏，触摸使用逆变换。双核分块旋转、双输出缓冲和 TE 同步用于减少撕裂。检查 `scanout` 的 TE 超时和 DMA 错误计数。
 
@@ -69,4 +70,4 @@ RPC701 的 [协议定义](components/rpc701/protobuf/rpc_messages.proto) 和配�
 python3 tests/run.py
 ```
 
-测试覆盖结束对话、迟到的回复事件、再次唤醒、RGB565 旋转、局部刷新、触摸坐标、4 行和 8 行 DMA 分块恢复，以及模拟 Wi-Fi 环境下的扫描、凭据、重连和配网流程。可用环境变量 `CXX` 指定支持 C++20 和上述运行库的编译器。
+测试覆盖结束对话、迟到的回复事件、再次唤醒、音频淡入与跨包连续性、RGB565 旋转、局部刷新、触摸坐标、4 行和 8 行 DMA 分块恢复，以及模拟 Wi-Fi 环境下的扫描、凭据、重连和配网流程。可用环境变量 `CXX` 指定支持 C++20 和上述运行库的编译器。

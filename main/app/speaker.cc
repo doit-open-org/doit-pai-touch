@@ -1,4 +1,5 @@
 #include "app/speaker.h"
+#include "app/soft_start.h"
 #include "board/board.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -14,7 +15,7 @@
 #include <cstring>
 
 namespace {
-constexpr int kSamples = 160; // 10 ms of mono PCM at 16 kHz
+constexpr int kSamples = speaker::SoftStart::kBlockSamples;
 constexpr int kPreroll = 24;  // 240 ms to absorb network and decoder jitter
 struct Packet {
     unsigned generation;
@@ -73,7 +74,16 @@ void Decode(void*) {
     }
 }
 
+void WaitForNextBlock(TickType_t& clock) {
+    // Keep one clock through silence and speech. Avoid a burst after a stall.
+    const auto now = xTaskGetTickCount();
+    if (now - clock >= pdMS_TO_TICKS(10)) clock = now;
+    xTaskDelayUntil(&clock, pdMS_TO_TICKS(10));
+}
+
 void Transmit(void*) {
+    static constexpr int16_t silence[kSamples]{};
+    speaker::SoftStart startup;
     Block block;
     unsigned playing = 0;
     int64_t last = 0;
@@ -85,31 +95,41 @@ void Transmit(void*) {
             playing = 0;
             continue;
         }
-        if (block.generation != playing) {
-            uint32_t start = Millis();
-            while (block.generation == generation.load() &&
-                   uxQueueMessagesWaiting(blocks) + 1 < kPreroll && Millis() - start < 285)
-                vTaskDelay(pdMS_TO_TICKS(3));
+        if (block.generation != playing && block.generation == generation.load()) {
+            const bool first = startup.Begin(block.generation);
+            const auto start = Millis();
+            int silent_blocks = 0;
+            clock = xTaskGetTickCount();
+            // Prime the JL701 while filling the existing jitter buffer. Keep
+            // the first voice block intact and check cancellation every 10 ms.
+            while (block.generation == generation.load()) {
+                const bool buffered = uxQueueMessagesWaiting(blocks) + 1 >= kPreroll ||
+                                      Millis() - start >= 285;
+                if (buffered && (!first || silent_blocks >= speaker::SoftStart::kSilentBlocks)) break;
+                if (first) {
+                    if (!pai::WritePcm(silence, kSamples)) ++rejected;
+                    ++silent_blocks;
+                    WaitForNextBlock(clock);
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(3));
+                }
+            }
             if (block.generation == generation.load()) {
-                // Preserve the last send time across starvation so the maximum
-                // interval includes rebuffering pauses within the same answer.
-                if (sent.load()) ++breaks;
+                if (!first && sent.load()) ++breaks;
                 else last = 0;
                 playing = block.generation;
-                clock = xTaskGetTickCount();
+                if (!first) clock = xTaskGetTickCount();
             }
         }
         if (block.generation == generation.load()) {
+            startup.Apply(block.pcm, kSamples);
             auto now = esp_timer_get_time();
             const unsigned gap = last ? now - last : 0;
             if (gap > max_gap_us) max_gap_us = gap;
             last = now;
             if (!pai::WritePcm(block.pcm, kSamples)) ++rejected;
             ++sent;
-            // One continuous 10 ms clock, independent of Opus frame boundaries.
-            // Don't burst several packets after a long scheduler stall.
-            if (xTaskGetTickCount() - clock >= pdMS_TO_TICKS(10)) clock = xTaskGetTickCount();
-            xTaskDelayUntil(&clock, pdMS_TO_TICKS(10));
+            WaitForNextBlock(clock);
             last_play_ms = Millis();
         }
         --pending;
