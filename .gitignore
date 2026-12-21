@@ -1,0 +1,34 @@
+# ESP-IDF and CMake generate these from the committed defaults and lockfile.
+/build/
+/build-*/
+/build_*/
+/cmake-build-*/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/compile_commands.json
+/dependencies.lock.tmp
+
+# Device backups, credentials, serial logs and local test artifacts
+/local/
+/backups/
+.env
+.env.*
+!.env.example
+*.log
+*.bin
+*.elf
+*.map
+*.pem
+*.key
+
+# Python and local editor state
+__pycache__/
+*.py[cod]
+/.venv/
+/.cache/
+/.idea/
+/.vscode/
+*.swp
+*.swo
+.DS_Store

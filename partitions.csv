@@ -1,0 +1,5 @@
+# ESP-IDF single factory app layout. The demo needs more than the stock 1 MiB.
+# Name,   Type, SubType, Offset, Size,   Flags
+nvs,      data, nvs,           , 0x6000,
+phy_init, data, phy,           , 0x1000,
+factory,  app,  factory,       , 4M,
