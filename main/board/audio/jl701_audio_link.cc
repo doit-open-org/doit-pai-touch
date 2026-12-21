@@ -24,7 +24,10 @@ constexpr char kTag[] = "Jl701AudioLink";
  * every 10 ms. The UART could burst far ahead of that, which fills and starves
  * the coprocessor receive buffer, so the speaker task paces its writes. */
 constexpr size_t kPcmPacketSamples = 160;
-
+constexpr int kPcmPacketMs = 10;
+// The JL701 starts its decoder at 160 ms. Leave another 160 ms for the
+// output stage to settle before raising the volume on the silent tail.
+constexpr int kPrimeMs = 320;
 
 constexpr int kHeartbeatIntervalMs = 2000;
 constexpr int32_t kDefaultKeepAliveMs = 4000;
@@ -80,6 +83,44 @@ void WakeSlave() {
                                  UART_PIN_NO_CHANGE));
 }
 
+// A successful SET can still be overwritten by the JL701's boot defaults.
+// Check the settled value, allowing for quantization to 32 volume levels.
+int SetOutputVolume(int percent) {
+    const int tolerance = percent == 0 ? 0 : 2;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int result = rpc_music_volume_set(percent);
+        if (result != RPC_ERR_SUCCESS) return result;
+        vTaskDelay(pdMS_TO_TICKS(80));
+        int32_t actual = -1;
+        result = rpc_music_volume_get(&actual);
+        if (result != RPC_ERR_SUCCESS) return result;
+        if (actual >= percent - tolerance && actual <= percent + tolerance) {
+            return RPC_ERR_SUCCESS;
+        }
+        ESP_LOGW(kTag, "JL701 volume requested %d%%, read back %ld%%",
+                 percent, static_cast<long>(actual));
+    }
+    return RPC_ERR_FAILURE;
+}
+
+int PrimeOutput(int volume) {
+    // The link is still private to the handshake. No speech can interleave
+    // with these packets or with the synchronous volume RPCs.
+    static uint8_t silence[kPcmPacketSamples * sizeof(int16_t)]{};
+    int result = SetOutputVolume(0);
+    if (result == RPC_ERR_SUCCESS) {
+        auto tick = xTaskGetTickCount();
+        for (int ms = 0; ms < kPrimeMs; ms += kPcmPacketMs) {
+            result = rpc_sen_audio_pcm(silence, sizeof(silence));
+            if (result != RPC_ERR_SUCCESS) break;
+            xTaskDelayUntil(&tick, pdMS_TO_TICKS(kPcmPacketMs));
+        }
+    }
+    // Even on a failed packet, don't leave the coprocessor muted.
+    const int restore = SetOutputVolume(volume);
+    return result == RPC_ERR_SUCCESS ? restore : result;
+}
+
 /* Sends the handshake that configures keep-alive, the remote amplifier pin and
  * the audio codec format. The reply arrives through the UART receive task, so
  * that task must already be running. */
@@ -106,16 +147,15 @@ int InitializeSlave(bool wake_first) {
     if (conf.keep_alive_ms > 0) {
         s_link.keep_alive_ms.store(conf.keep_alive_ms);
     }
-    // The volume RPC waits for a reply. Set it on each successful handshake
-    // before exposing the audio link, well ahead of the first PCM packet.
     const auto volume = std::min<int>(s_link.config.volume_percent, 100);
-    const int volume_result = rpc_music_volume_set(volume);
-    if (volume_result != RPC_ERR_SUCCESS) {
-        ESP_LOGW(kTag, "JL701 volume setup failed (%d), retrying handshake", volume_result);
+    const int output_result = PrimeOutput(volume);
+    if (output_result != RPC_ERR_SUCCESS) {
+        ESP_LOGW(kTag, "JL701 output startup failed (%d), retrying handshake", output_result);
         s_link.ready.store(false);
-        return volume_result;
+        return output_result;
     }
-    ESP_LOGI(kTag, "JL701 volume set to %d%%", volume);
+    ESP_LOGI(kTag, "JL701 output primed at 0%% for %d ms, volume restored to %d%%",
+             kPrimeMs, volume);
     s_link.ready.store(true);
     ESP_LOGI(kTag, "JL701 audio ready on UART%d at %d baud",
              static_cast<int>(s_link.config.uart_num),

@@ -58,7 +58,8 @@ RPC701 的 [协议定义](components/rpc701/protobuf/rpc_messages.proto) 和配�
 | CST826 | I²C1，地址 `0x15` | SDA 45，SCL 42，复位 46 |
 
 - **无法对话**。先检查串口是否依次出现 `Wi-Fi connected` 和 `Transport connected`。若点屏能对话但语音唤醒无效，检查 `JL701 audio ready` 与 `Wake word` 日志。
-- **首次出声有杂音**。JL701 握手时设置 55% 音量。每次打开播放流，先利用预缓冲时间发送至少 60 ms 的静音，再从首个有效采样开始用 40 ms 平滑淡入。参数在 [soft_start.h](main/app/soft_start.h)。如果只发送全零 PCM 时仍有响声，需要进一步检查 JL701 的 DAC 和功放启用时序。
+- **开机后首次播放**。[JL701 握手](main/board/audio/jl701_audio_link.cc)时先把播放音量调到 0%，读回确认后发送 320 ms 全零 PCM，让解码器在静音时启动。恢复并核对 55% 音量后，串口会显示 `JL701 output primed`。这一步在开机或链路重建时执行，正常约需半秒。每次对话的首段语音仍保留至少 60 ms 静音和 [40 ms 淡入](main/app/soft_start.h)。
+- **排查开机弹响**。完全断电再上电，分别留意开机预热、第一次回答和第二次回答。如果在预热时也能听到弹响，需进一步检查 JL701 的 DAC 偏置和功放使能时序。音量读回值只能确认软件设置，无法反映扬声器端的电压变化。
 - **播放不连续**。[播放任务](main/app/speaker.cc)将 Opus 解码为 16 kHz 单声道 PCM，目标预缓冲为 240 ms，每 10 ms 向 JL701 发送 160 个采样。查看 `speaker` 中的最大发送间隔 `max gap`、重新缓冲次数 `rebuffer` 和本地处理错误数 `errors`。
 - **显示或触摸异常**。[显示驱动](main/board/display/)将原生 240 × 296 屏幕旋转为 296 × 240 横屏，触摸使用逆变换。双核分块旋转、双输出缓冲和 TE 同步用于减少撕裂。检查 `scanout` 的 TE 超时和 DMA 错误计数。
 
