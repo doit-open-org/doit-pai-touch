@@ -1,4 +1,5 @@
 #include "app/chat.h"
+#include "app/session.h"
 #include "app/speaker.h"
 #include "app/ui.h"
 #include "board/board.h"
@@ -23,13 +24,12 @@ esp_xiaozhi_chat_handle_t client;
 bool mqtt;
 int frame_ms = 60;
 std::atomic<bool> connected{false}, failed{false}, accepting{false};
-struct Command {
-    bool stop;
+struct WakeRequest {
     char word[32];
 };
-QueueHandle_t commands;
-enum class Tts { Quiet, Playing, Draining };
-std::atomic<Tts> tts{Tts::Quiet};
+QueueHandle_t wake_requests;
+chat::Session session;
+using Phase = chat::Session::Phase;
 
 int64_t Now() { return esp_timer_get_time() / 1000; }
 void Delay(int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
@@ -47,15 +47,16 @@ void Event(esp_xiaozhi_chat_event_t id, void* data, void*) {
     } else if (id == ESP_XIAOZHI_CHAT_EVENT_CHAT_TTS_STATE && data) {
         auto* t = static_cast<esp_xiaozhi_chat_tts_state_t*>(data);
         if (t->state == ESP_XIAOZHI_CHAT_TTS_STATE_START) {
-            tts = Tts::Playing;
-            ui::Show(State::Speaking);
+            session.Reply();
         } else if (t->state == ESP_XIAOZHI_CHAT_TTS_STATE_STOP) {
-            tts = Tts::Draining;
+            session.Drain();
         }
     } else if (id == ESP_XIAOZHI_CHAT_EVENT_CHAT_TEXT && data) {
         auto* text = static_cast<esp_xiaozhi_chat_text_data_t*>(data);
         bool user = text->role == ESP_XIAOZHI_CHAT_TEXT_ROLE_USER;
-        if (text->text) ui::Show(user ? State::Listening : State::Speaking, text->text);
+        if (!text->text) return;
+        if (user) session.Transcript(text->text);
+        else session.Reply(text->text);
         ESP_LOGI(TAG, "%s text received", user ? "STT" : "TTS");
     }
 }
@@ -99,17 +100,18 @@ esp_err_t Bootstrap() {
 }
 
 esp_err_t Listen() {
+    if (session.Current() != Phase::Listening) return ESP_OK;
     pai::FlushMic();
     auto ret = esp_xiaozhi_chat_send_start_listening(client, ESP_XIAOZHI_CHAT_LISTENING_MODE_AUTO);
     if (ret == ESP_OK) {
-        ui::Show(State::Listening);
+        session.Listening();
         ESP_LOGI(TAG, "Listening");
     }
     return ret;
 }
 
 esp_err_t Talk(const char* word) {
-    ui::Show(State::Opening);
+    session.Open();
     esp_xiaozhi_chat_audio_t input{};
     input.format = "opus";
     input.sample_rate = 16000;
@@ -122,9 +124,7 @@ esp_err_t Talk(const char* word) {
     ESP_LOGI(TAG, "Channel open, Opus TX %d ms, RX %d Hz / %d ms", frame_ms,
              output.sample_rate, output.frame_duration);
     if (!output.format || strcmp(output.format, "opus")) return ESP_ERR_NOT_SUPPORTED;
-    if (ui::InSettings() || uxQueueMessagesWaiting(commands)) return ESP_OK;
-    tts = Tts::Quiet;
-    speaker::Begin();
+    if (ui::InSettings() || !session.Activate()) return ESP_OK;
     if (*word) ret = esp_xiaozhi_chat_send_wake_word(client, word);
     if (ret == ESP_OK) ret = Listen();
     int64_t deadline = Now() + kSilenceMs;
@@ -132,36 +132,33 @@ esp_err_t Talk(const char* word) {
     unsigned sent = 0;
     uint8_t packet[1500];
     while (ret == ESP_OK && !failed && wifi.IsConnected() && pai::Ready() &&
-           !ui::InSettings() && esp_xiaozhi_chat_is_audio_channel_opened(client)) {
-        Command command{};
-        if (xQueueReceive(commands, &command, pdMS_TO_TICKS(8))) {
-            if (command.stop) break;
+           !ui::InSettings() && session.Current() != Phase::Closing &&
+           esp_xiaozhi_chat_is_audio_channel_opened(client)) {
+        WakeRequest command{};
+        if (xQueueReceive(wake_requests, &command, pdMS_TO_TICKS(8))) {
             // Another hardware wake during a reply interrupts the current answer.
-            if (tts != Tts::Quiet) {
-                speaker::Stop();
+            if (session.Interrupt()) {
                 ret = esp_xiaozhi_chat_send_abort_speaking(client,
                     ESP_XIAOZHI_CHAT_ABORT_SPEAKING_REASON_WAKE_WORD_DETECTED);
-                speaker::Begin();
-                tts = Tts::Quiet;
-                if (ret == ESP_OK) ret = Listen();
+                if (ret == ESP_OK && session.Activate()) ret = Listen();
             }
             deadline = Now() + kSilenceMs;
             continue;
         }
-        auto state = tts.load();
-        if (state == Tts::Draining) {
+        const auto state = session.Current();
+        if (state == Phase::Closing) break;
+        if (state == Phase::Draining) {
             if (!drain_since) drain_since = Now();
-            if (Now() - drain_since >= 200 && !speaker::Busy() &&
-                tts.compare_exchange_strong(state, Tts::Quiet)) {
+            if (Now() - drain_since >= 200 && !speaker::Busy() && session.Resume()) {
                 speaker::Report();
                 ret = Listen();
                 deadline = Now() + kSilenceMs;
             }
         } else {
             drain_since = 0;
-            if (state == Tts::Quiet && !speaker::Busy()) {
+            if (state == Phase::Listening && !speaker::Busy()) {
                 const int n = pai::ReadMic(packet, sizeof(packet));
-                if (n > 0) {
+                if (n > 0 && session.Current() == Phase::Listening) {
                     ret = esp_xiaozhi_chat_send_audio_data(client,
                         reinterpret_cast<const char*>(packet), n);
                     if (ret == ESP_OK && ++sent == 1) ESP_LOGI(TAG, "First mic packet sent (%d bytes)", n);
@@ -177,32 +174,40 @@ esp_err_t Talk(const char* word) {
 
 void Serve() {
     ESP_LOGI(TAG, "Transport connected");
-    xQueueReset(commands);
-    ui::Show(State::Ready);
+    xQueueReset(wake_requests);
+    session.Ready();
     accepting = true;
     while (wifi.IsConnected() && !failed && (connected || !mqtt)) {
-        Command command{};
-        if (!xQueueReceive(commands, &command, pdMS_TO_TICKS(150))) {
+        WakeRequest command{};
+        if (!xQueueReceive(wake_requests, &command, pdMS_TO_TICKS(150))) {
             pai::FlushMic();
             continue;
         }
-        if (command.stop || ui::InSettings() || !pai::Ready()) continue;
+        if (ui::InSettings() || !pai::Ready()) continue;
         // Avoid AP beacon buffering during a real-time UDP conversation.
         wifi_ps_type_t power_save = WIFI_PS_MIN_MODEM;
         esp_wifi_get_ps(&power_save);
         esp_wifi_set_ps(WIFI_PS_NONE);
         auto ret = Talk(command.word);
-        esp_wifi_set_ps(power_save);
-        speaker::Stop();
-        if (esp_xiaozhi_chat_is_audio_channel_opened(client))
-            esp_xiaozhi_chat_send_stop_listening(client);
+        // "listen.stop" submits an utterance for a response. Ending the
+        // conversation cancels it instead, then closes the session (goodbye).
+        session.Close();
+        pai::FlushMic();
+        if (esp_xiaozhi_chat_is_audio_channel_opened(client)) {
+            auto aborted = esp_xiaozhi_chat_send_abort_speaking(client,
+                ESP_XIAOZHI_CHAT_ABORT_SPEAKING_REASON_STOP_LISTENING);
+            if (aborted != ESP_OK) ESP_LOGW(TAG, "Abort: %s", esp_err_to_name(aborted));
+        }
         auto closed = esp_xiaozhi_chat_close_audio_channel(client);
+        esp_wifi_set_ps(power_save);
+        xQueueReset(wake_requests);
         if (ret != ESP_OK || closed != ESP_OK) {
             ESP_LOGW(TAG, "Channel: %s, close: %s", esp_err_to_name(ret), esp_err_to_name(closed));
             failed = true;
             break;
         }
-        ui::Show(State::Ready);
+        session.Ready();
+        ESP_LOGI(TAG, "Channel closed, ready for wake");
     }
     accepting = false;
 }
@@ -229,8 +234,8 @@ void CheckMic() {
 } // namespace
 
 void chat::Init() {
-    commands = xQueueCreate(1, sizeof(Command));
-    ESP_ERROR_CHECK(commands ? ESP_OK : ESP_ERR_NO_MEM);
+    wake_requests = xQueueCreate(1, sizeof(WakeRequest));
+    ESP_ERROR_CHECK(wake_requests ? ESP_OK : ESP_ERR_NO_MEM);
     esp_xiaozhi_protocol_capabilities_t caps{};
     caps.udp_probe = true;
     ESP_ERROR_CHECK(esp_xiaozhi_protocol_set_capabilities(&caps));
@@ -239,15 +244,16 @@ void chat::Init() {
 }
 
 void chat::Wake(const char* word) {
-    if (!accepting || ui::InSettings()) return;
-    Command cmd{};
+    if (!accepting || ui::InSettings() || session.Current() == Phase::Closing) return;
+    WakeRequest cmd{};
     strlcpy(cmd.word, word, sizeof(cmd.word));
-    xQueueOverwrite(commands, &cmd);
+    xQueueOverwrite(wake_requests, &cmd);
 }
 
 void chat::End() {
-    const Command cmd{true, {}};
-    xQueueOverwrite(commands, &cmd);
+    // Cancellation is latched independently of wake events. The chat task
+    // observes it within its next poll and owns all network shutdown calls.
+    if (session.Close()) ESP_LOGI(TAG, "End requested");
 }
 
 void chat::Run() {

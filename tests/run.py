@@ -24,6 +24,8 @@ def run_test(output, sources, *flags):
 def main():
     with tempfile.TemporaryDirectory(prefix="pai-touch-tests-") as tmp:
         root = Path(tmp)
+        run_test(root / "chat", [TESTS / "chat" / "session_test.cc"], "-pthread")
+
         display = TESTS / "display"
         run_test(root / "rotation", [display / "rotation_test.cc"], "-I", DISPLAY)
         for lines in (4, 8):

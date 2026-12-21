@@ -145,6 +145,7 @@ void UpdateHome() {
     case State::Opening: status = "正在打开语音通道"; button = "取消"; break;
     case State::Listening: status = "请说话"; button = "结束对话"; break;
     case State::Speaking: status = "小智正在回答"; button = "结束对话"; break;
+    case State::Closing: status = "正在结束对话"; break;
     case State::Error: status = "连接失败，稍后重试"; button = "检查网络"; break;
     }
     Update(title, status);
