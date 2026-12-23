@@ -2,6 +2,11 @@
 
 面向 DOIT Pai Touch 的 ESP-IDF 示例。主控 ESP32-S3 通过 [esp_xiaozhi 0.2.0](https://components.espressif.com/components/espressif/esp_xiaozhi/versions/0.2.0) 接入小智，板载 JL701 通过 RPC701 提供本地唤醒、麦克风上行和扬声器播放。触屏可完成 Wi-Fi 配网、查看对话字幕和结束对话。
 
+## 购买
+
+- [独立站购买](https://www.doiting.com/product/jimitu-smart-ai-learning-camera-for-kids-open-sdk-for-custom-ai-backend-integration/)
+- [淘宝购买](https://item.taobao.com/item.htm?id=1109076078243&spm=a213gs.v2success.0.0.670c4831z7Tl3s)
+
 ## 编译与烧录
 
 已在 ESP-IDF v6.2-beta1、16 MiB Flash 和 8 MiB 八线 PSRAM 的设备上验证。项目已指定目标芯片为 `esp32s3`。首次构建需要联网下载 [锁定版本的依赖](dependencies.lock)。
